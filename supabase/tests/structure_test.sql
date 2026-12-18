@@ -3,7 +3,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(21);
+select plan(22);
 
 select is_empty(
   $$ select tablename from pg_tables where schemaname = 'public' and not rowsecurity $$,
@@ -110,6 +110,14 @@ select ok(
   not has_function_privilege('integration', 'public.place_order(uuid, jsonb, text, uuid)', 'execute')
     and not has_function_privilege('integration', 'public.advance_delivery(uuid)', 'execute'),
   'a cash register neither orders nor delivers'
+);
+
+select ok(
+  not has_table_privilege('authenticated', 'public.audit_log', 'insert')
+    and not has_table_privilege('authenticated', 'public.audit_log', 'update')
+    and not has_table_privilege('authenticated', 'public.audit_log', 'delete')
+    and not has_table_privilege('integration', 'public.audit_log', 'select'),
+  'the audit log is written by triggers only and read by nobody but admins'
 );
 
 select * from finish();

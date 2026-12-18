@@ -8,7 +8,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(109);
+select plan(115);
 
 -- act as a signed in user the way the api does: the user id in the jwt claims, the authenticated role
 create schema tests;
@@ -178,8 +178,8 @@ select throws_ok(
   '22023', null, 'an order without an idempotency key is refused');
 select results_eq($$ select total from orders where id = (select id from placed) $$,
   $$ select plov_price * 3 from expected $$, 'place_order takes the price from the menu');
-select results_eq($$ select type from order_events where order_id = (select id from placed) $$,
-  $$ values ('placed') $$, 'placing an order is recorded');
+select results_eq($$ select type, actor_role from order_events where order_id = (select id from placed) $$,
+  $$ values ('placed', 'customer') $$, 'placing an order is recorded with the customer as its author');
 select throws_ok(
   $$ select public.place_order('00000000-0000-0000-0000-0000000000f1',
        '[{"menu_item_id": "00000000-0000-0000-0000-000000000012", "quantity": 1}]', 'x', gen_random_uuid()) $$,
@@ -236,12 +236,14 @@ select is_empty($$ select id from profiles where id <> auth.uid() $$,
   'staff do not read customers'' profiles');
 select is_empty($$ select user_id from restaurant_staff where user_id <> auth.uid() $$,
   'staff do not see who else is hired');
+select is_empty($$ select id from audit_log $$, 'staff do not read the audit log');
 
 select lives_ok($$ select public.set_order_status((select id from placed), 'cooking') $$,
   'staff start cooking an order of their restaurant');
 select results_eq(
-  $$ select type, actor_id from order_events where order_id = (select id from placed) and type = 'status_cooking' $$,
-  $$ values ('status_cooking', '00000000-0000-0000-0000-0000000000b1'::uuid) $$,
+  $$ select type, actor_id, actor_role from order_events
+     where order_id = (select id from placed) and type = 'status_cooking' $$,
+  $$ values ('status_cooking', '00000000-0000-0000-0000-0000000000b1'::uuid, 'staff') $$,
   'the status change is recorded with who made it');
 select throws_ok($$ select public.set_order_status((select id from placed), 'delivered') $$, '22023', null,
   'staff cannot mark an order delivered, only the courier can');
@@ -399,6 +401,12 @@ select is_empty($$ select id from menu_items where id = '00000000-0000-0000-0000
   'a dish on the stop list disappears from the customer''s menu at once');
 reset role;
 
+select results_eq(
+  $$ select actor_id, actor_role, actor_restaurant from order_events
+     where order_id = '00000000-0000-0000-0000-000000000108' and type = 'status_cooking' $$,
+  $$ values (null::uuid, 'integration', '00000000-0000-0000-0000-0000000000f1'::uuid) $$,
+  'a status the register set is recorded as the register of that restaurant, not as nobody');
+
 -- -------------------------------------------------------------------- admin
 
 update expected set all_orders = (select count(*)::int from orders);
@@ -423,6 +431,20 @@ select lives_ok(
   $$ insert into restaurant_staff (restaurant_id, user_id)
      values ('00000000-0000-0000-0000-0000000000f2', '00000000-0000-0000-0000-0000000000b1') $$,
   'an admin hires staff');
+select results_eq(
+  $$ select actor_role, actor_restaurant, old_row ->> 'is_available', new_row ->> 'is_available' from audit_log
+     where table_name = 'menu_items' and actor_role = 'integration' $$,
+  $$ values ('integration', '00000000-0000-0000-0000-0000000000f1'::uuid, 'true', 'false') $$,
+  'an admin sees in the audit log that the register put a dish on the stop list');
+select results_eq(
+  $$ select actor_id, old_row ->> 'price', new_row ->> 'price' from audit_log
+     where table_name = 'menu_items' and action = 'update' and actor_role = 'staff' $$,
+  $$ values ('00000000-0000-0000-0000-0000000000b1'::uuid, (select plov_price::text from expected), '2500') $$,
+  'and who changed a price, from what to what');
+select results_eq(
+  $$ select count(*)::int from audit_log where table_name = 'restaurant_staff' and action = 'insert' and actor_role = 'admin' $$,
+  $$ select 1 $$, 'and the hire they just made');
+select throws_ok($$ delete from audit_log $$, '42501', null, 'an admin cannot delete from the audit log');
 select throws_ok($$ update order_events set type = 'placed' $$, '42501', null, 'an admin cannot rewrite the event log');
 select throws_ok($$ delete from order_events $$, '42501', null, 'an admin cannot delete from the event log');
 select throws_ok($$ update profiles set role = 'admin' where id = '00000000-0000-0000-0000-0000000000d1' $$, '42501', null,
