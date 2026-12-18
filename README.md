@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/arsik17/supabase-rls-matrix/actions/workflows/ci.yml/badge.svg)](https://github.com/arsik17/supabase-rls-matrix/actions/workflows/ci.yml)
 
-The access layer of a food delivery backend on Supabase: who can read and change which rows, written as Postgres row level security and proven by 130 pgTAP assertions. Customers order, restaurant staff cook, couriers deliver, a restaurant's cash register keeps the stop list, admins see everything, and everyone else, signed in or not, sees nothing but the menu.
+The access layer of a food delivery backend on Supabase: who can read and change which rows, written as Postgres row level security and proven by 150 pgTAP assertions. Customers order, restaurant staff cook, couriers deliver, a restaurant's cash register keeps the stop list, admins see everything, and everyone else, signed in or not, sees nothing but the menu.
 
 It is a companion to [food-order-agent](https://github.com/arsik17/food-order-agent), the bot that takes orders in free text. The bot talks to the database with a service role; this is the layer a restaurant app and a courier app would go through.
 
@@ -33,12 +33,13 @@ Nobody changes a role, a price inside an order, a total or the event log through
 - **A policy compares rows with a set computed once, not with a function called per row.** The first version asked `can_see_order(id)` for every row; a staff member counting their orders among 10 000 took 619 ms. Now a policy asks once per query for "the restaurants I work at" and "the orders I deliver", wraps every call in `(select ...)` so Postgres runs it once, and compares rows with a hashed set: 0.86 ms for the same query. The matrix passed unchanged before and after, which is the point of having it. Measured with [scripts/bench_policies.sql](scripts/bench_policies.sql).
 - **Statuses move along a table of allowed steps.** Update policies could only say which statuses a role may write, not from where: staff could move a ready order back to cooking. Now `set_order_status` finds out who is calling (customer of the order, staff of its restaurant, its cash register or an admin) and looks the step up in `private.order_transitions`; a step that is not there is refused. An order the courier has picked up cannot be cancelled by anyone, and `delivered` is reached only through `advance_delivery`.
 - **A cash register gets its own role, not the service role.** A POS like iiko or r_keeper keeps the stop list and reports kitchen statuses. With the service role it would skip every policy. Here it calls the API with a JWT that says `role: integration` and its restaurant id; the role can switch dishes on and off and move orders of that restaurant, and nothing else: no people, no deliveries, no prices, no event log.
-- **An order is placed once per idempotency key.** The client makes up a key per order and sends it with every try; a retry after a timeout gives back the first order instead of a second one. Two tries at the same moment are serialized with an advisory lock on the key.
-- **Every change leaves an event.** Triggers and the two functions write `order_events` with who did it; no role has `insert`, `update` or `delete` on it.
+- **An order is placed once per idempotency key.** The client makes up a key per order and sends it with every try; a retry after a timeout gives back the first order instead of a second one. Two tries at the same moment are serialized with an advisory lock on the key. The request leaves a fingerprint, so the same key with other dishes is refused instead of quietly answered with the old order.
+- **Every change leaves a record with its author.** Order changes go to `order_events`; changes to restaurants, hires and dishes, the stop list included, go to `audit_log` with the old and new row. One trigger fills in the author of every event, so no function can forget it: the user, the kind of caller (customer, staff, courier, admin, cash register or a system script with the service role) and, for a register, its restaurant. A register has no user id, and before this its changes were recorded with an empty author. Only admins read the audit log, and nobody changes either log.
+- **The address is personal data, given out while it is needed.** A policy chooses rows, not columns, so the `delivery_address` column is closed and `delivery_address()` gives it out: always to the customer and to admins, to the restaurant and the courier only while the order is open. A cash register never gets it: the kitchen does not need it.
 
 ## How the tests work
 
-[supabase/tests/structure_test.sql](supabase/tests/structure_test.sql) checks rules about the schema by reading the catalog: every table in `public` has row level security, `anon` has no grants, no policy applies to every role, every private helper is `security definer` with a fixed `search_path`, and the column grants above. These checks also cover tables added later: a new table without row level security fails here.
+[supabase/tests/structure_test.sql](supabase/tests/structure_test.sql) checks rules about the schema by reading the catalog: every table in `public` has row level security, `anon` has no grants, no policy applies to every role, every private function has a fixed `search_path`, every helper a policy calls is `security definer` (found by reading the policies themselves), and the column grants above. These checks also cover tables added later: a new table without row level security fails here.
 
 [supabase/tests/rls_matrix_test.sql](supabase/tests/rls_matrix_test.sql) acts as each role the way PostgREST does, with the user id in `request.jwt.claims` and the `authenticated` role, and follows one rule set:
 
@@ -74,9 +75,8 @@ psql postgresql://postgres:postgres@127.0.0.1:55322/postgres -f scripts/bench_po
 - One role per user. A person who is both a courier and a customer needs two accounts.
 - A role is global, not per restaurant: someone who owns one restaurant and cooks at another cannot be described. The usual fix puts memberships into the JWT with a Supabase auth hook, at a price: a fired employee keeps access until their token expires.
 - The cash register's JWT is signed with the project secret by hand; there is no rotation or revocation of a single register's key.
-- The same idempotency key with different dishes gives back the first order without saying the dishes differ.
-- Admin actions on menus and hires are not written to the event log, only order changes are.
-- A courier and the restaurant can read the delivery address after the order is delivered; it is not hidden once a delivery ends.
+- Closing the address column means a client cannot `select *` from `orders`; it names the columns it needs.
+- The audit log keeps whole rows. Restaurants and dishes hold no personal data, but a table that does would need its personal fields left out of the log.
 - Storage buckets and realtime channels have policies of their own and are not covered here.
 - Roles and hires are changed with the service role or by an admin hire; there is no invitation flow.
 - Test users are inserted into `auth.users` directly with an id and an email, not through Supabase Auth.
