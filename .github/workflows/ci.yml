@@ -1,0 +1,19 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: supabase/setup-cli@v3
+        with:
+          # the same major version as local development, config.toml is written for it
+          version: "^2"
+      # only the database container: the tests need nothing else. it applies the migrations
+      - run: supabase db start
+      - run: supabase test db
