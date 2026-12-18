@@ -3,7 +3,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(18);
+select plan(21);
 
 select is_empty(
   $$ select tablename from pg_tables where schemaname = 'public' and not rowsecurity $$,
@@ -90,6 +90,26 @@ select ok(
   not has_table_privilege('authenticated', 'private.order_transitions', 'insert')
     and not has_table_privilege('authenticated', 'private.order_transitions', 'select'),
   'nobody reads or adds allowed status steps through the api'
+);
+
+select ok(
+  not has_table_privilege('integration', 'public.profiles', 'select')
+    and not has_table_privilege('integration', 'public.deliveries', 'select')
+    and not has_table_privilege('integration', 'public.order_events', 'select')
+    and not has_table_privilege('integration', 'public.restaurant_staff', 'select'),
+  'a cash register reads no people, deliveries, events or staff'
+);
+select ok(
+  has_column_privilege('integration', 'public.menu_items', 'is_available', 'update')
+    and not has_column_privilege('integration', 'public.menu_items', 'price', 'update')
+    and not has_table_privilege('integration', 'public.menu_items', 'insert')
+    and not has_table_privilege('integration', 'public.menu_items', 'delete'),
+  'a cash register only switches dishes on and off'
+);
+select ok(
+  not has_function_privilege('integration', 'public.place_order(uuid, jsonb, text)', 'execute')
+    and not has_function_privilege('integration', 'public.advance_delivery(uuid)', 'execute'),
+  'a cash register neither orders nor delivers'
 );
 
 select * from finish();

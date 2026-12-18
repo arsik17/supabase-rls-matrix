@@ -8,7 +8,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(90);
+select plan(106);
 
 -- act as a signed in user the way the api does: the user id in the jwt claims, the authenticated role
 create schema tests;
@@ -16,6 +16,14 @@ create function tests.act_as(who uuid) returns void language plpgsql as $$
 begin
   perform set_config('request.jwt.claims', json_build_object('sub', who, 'role', 'authenticated')::text, true);
   perform set_config('role', 'authenticated', true);
+end;
+$$;
+-- act as a restaurant's cash register: the integration role with its restaurant in the claims
+create function tests.act_as_register(restaurant uuid) returns void language plpgsql as $$
+begin
+  perform set_config('request.jwt.claims',
+    json_build_object('role', 'integration', 'restaurant_id', restaurant)::text, true);
+  perform set_config('role', 'integration', true);
 end;
 $$;
 grant usage on schema tests to authenticated;
@@ -58,7 +66,8 @@ insert into menu_items (id, restaurant_id, name, price, is_available) values
   ('00000000-0000-0000-0000-000000000013', '00000000-0000-0000-0000-0000000000f2', 'Лагман', 1500, true);
 
 -- 101 ready with a courier, 102 new at the other restaurant, 103 new to cancel, 104 ready for a courier,
--- 105 cooking at the other restaurant, 106 ready for a wrong assignment, 107 ready at the other restaurant
+-- 105 cooking at the other restaurant, 106 ready for a wrong assignment, 107 ready at the other restaurant,
+-- 108 new for the cash register
 insert into orders (id, restaurant_id, customer_id, status, total, delivery_address) values
   ('00000000-0000-0000-0000-000000000101', '00000000-0000-0000-0000-0000000000f1',
    '00000000-0000-0000-0000-0000000000d1', 'ready', 4000, 'Абая 10'),
@@ -73,7 +82,9 @@ insert into orders (id, restaurant_id, customer_id, status, total, delivery_addr
   ('00000000-0000-0000-0000-000000000106', '00000000-0000-0000-0000-0000000000f1',
    '00000000-0000-0000-0000-0000000000d2', 'ready', 2000, 'Сатпаева 5'),
   ('00000000-0000-0000-0000-000000000107', '00000000-0000-0000-0000-0000000000f2',
-   '00000000-0000-0000-0000-0000000000d2', 'ready', 1500, 'Сатпаева 5');
+   '00000000-0000-0000-0000-0000000000d2', 'ready', 1500, 'Сатпаева 5'),
+  ('00000000-0000-0000-0000-000000000108', '00000000-0000-0000-0000-0000000000f1',
+   '00000000-0000-0000-0000-0000000000d2', 'new', 2000, 'Сатпаева 5');
 
 insert into order_items (order_id, menu_item_id, quantity, unit_price) values
   ('00000000-0000-0000-0000-000000000101', '00000000-0000-0000-0000-000000000011', 2, 2000),
@@ -97,11 +108,15 @@ select
   (select count(*)::int from deliveries where courier_id = '00000000-0000-0000-0000-0000000000c1') as courier1_orders,
   (select price from menu_items where id = '00000000-0000-0000-0000-000000000011') as plov_price,
   (select count(*)::int from profiles) as all_profiles,
-  0 as all_orders;
+  0 as all_orders,
+  0 as register_dishes,
+  0 as register_orders;
 
 -- the id of an order placed by a customer during the tests
 create temporary table placed (id uuid);
-grant select on expected to authenticated;
+grant select on expected to authenticated, integration;
+-- the test runs pgtap while acting as the register; in production this role sees no extensions
+grant usage on schema extensions, tests to integration;
 grant select, insert on placed to authenticated;
 
 -- --------------------------------------------------------------------- anon
@@ -326,6 +341,50 @@ reset role;
 select tests.act_as('00000000-0000-0000-0000-0000000000b1');
 select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000106', 'cancelled') $$, '22023', null,
   'staff cannot cancel an order the courier has already picked up');
+reset role;
+
+-- ------------------------------------------------------------ cash register
+
+update expected set
+  register_dishes = (select count(*)::int from menu_items where restaurant_id = '00000000-0000-0000-0000-0000000000f1'),
+  register_orders = (select count(*)::int from orders where restaurant_id = '00000000-0000-0000-0000-0000000000f1');
+
+select tests.act_as_register('00000000-0000-0000-0000-0000000000f1');
+
+select results_eq($$ select count(*)::int from menu_items $$, $$ select register_dishes from expected $$,
+  'a register reads the whole menu of its restaurant');
+select is_empty($$ select id from menu_items where restaurant_id <> '00000000-0000-0000-0000-0000000000f1' $$,
+  'a register reads no other restaurant''s menu');
+select lives_ok($$ update menu_items set is_available = false where id = '00000000-0000-0000-0000-000000000011' $$,
+  'a register puts a dish on the stop list');
+select throws_ok($$ update menu_items set price = 1 where id = '00000000-0000-0000-0000-000000000011' $$, '42501', null,
+  'a register cannot change a price');
+select is_empty(
+  $$ update menu_items set is_available = false where id = '00000000-0000-0000-0000-000000000013' returning id $$,
+  'a register cannot stop a dish of another restaurant');
+select throws_ok($$ insert into menu_items (restaurant_id, name, price) values ('00000000-0000-0000-0000-0000000000f1', 'x', 1) $$, '42501', null,
+  'a register cannot add dishes');
+select results_eq($$ select count(*)::int from orders $$, $$ select register_orders from expected $$,
+  'a register reads the orders of its restaurant');
+select is_empty($$ select id from orders where restaurant_id <> '00000000-0000-0000-0000-0000000000f1' $$,
+  'a register reads no other restaurant''s orders');
+select lives_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000108', 'cooking') $$,
+  'the kitchen starts cooking through the register');
+select results_eq($$ select status::text from orders where id = '00000000-0000-0000-0000-000000000108' $$, $$ values ('cooking') $$,
+  'the order says so');
+select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000108', 'delivered') $$, '22023', null,
+  'a register cannot mark an order delivered');
+select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000102', 'cooking') $$, '42501', null,
+  'a register cannot move an order of another restaurant');
+select throws_ok($$ select id from profiles $$, '42501', null, 'a register cannot read people');
+select throws_ok($$ select order_id from deliveries $$, '42501', null, 'a register cannot read deliveries');
+select throws_ok($$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x') $$, '42501', null,
+  'a register cannot place orders');
+reset role;
+
+select tests.act_as('00000000-0000-0000-0000-0000000000d1');
+select is_empty($$ select id from menu_items where id = '00000000-0000-0000-0000-000000000011' $$,
+  'a dish on the stop list disappears from the customer''s menu at once');
 reset role;
 
 -- -------------------------------------------------------------------- admin
