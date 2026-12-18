@@ -8,7 +8,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(106);
+select plan(109);
 
 -- act as a signed in user the way the api does: the user id in the jwt claims, the authenticated role
 create schema tests;
@@ -125,7 +125,7 @@ set local role anon;
 select throws_ok($$ select * from orders $$, '42501', null, 'anon cannot read orders');
 select throws_ok($$ select * from menu_items $$, '42501', null, 'anon cannot read the menu');
 select throws_ok(
-  $$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x') $$,
+  $$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x', gen_random_uuid()) $$,
   '42501', null, 'anon cannot place an order'
 );
 reset role;
@@ -162,21 +162,33 @@ select throws_ok(
   '42501', null, 'a customer cannot insert an order with a price of their choice');
 select lives_ok(
   $$ insert into placed select public.place_order('00000000-0000-0000-0000-0000000000f1',
-       '[{"menu_item_id": "00000000-0000-0000-0000-000000000011", "quantity": 3}]', 'Абая 10') $$,
+       '[{"menu_item_id": "00000000-0000-0000-0000-000000000011", "quantity": 3}]', 'Абая 10',
+       '00000000-0000-0000-0000-00000000aaaa') $$,
   'a customer places an order through place_order');
+select results_eq(
+  $$ select public.place_order('00000000-0000-0000-0000-0000000000f1',
+       '[{"menu_item_id": "00000000-0000-0000-0000-000000000011", "quantity": 3}]', 'Абая 10',
+       '00000000-0000-0000-0000-00000000aaaa') $$,
+  $$ select id from placed $$, 'sending the same order again gives back the first one');
+select results_eq($$ select count(*)::int from orders $$, $$ select customer1_orders + 1 from expected $$,
+  'and does not make a second order');
+select throws_ok(
+  $$ select public.place_order('00000000-0000-0000-0000-0000000000f1',
+       '[{"menu_item_id": "00000000-0000-0000-0000-000000000011", "quantity": 1}]', 'Абая 10', null) $$,
+  '22023', null, 'an order without an idempotency key is refused');
 select results_eq($$ select total from orders where id = (select id from placed) $$,
   $$ select plov_price * 3 from expected $$, 'place_order takes the price from the menu');
 select results_eq($$ select type from order_events where order_id = (select id from placed) $$,
   $$ values ('placed') $$, 'placing an order is recorded');
 select throws_ok(
   $$ select public.place_order('00000000-0000-0000-0000-0000000000f1',
-       '[{"menu_item_id": "00000000-0000-0000-0000-000000000012", "quantity": 1}]', 'x') $$,
+       '[{"menu_item_id": "00000000-0000-0000-0000-000000000012", "quantity": 1}]', 'x', gen_random_uuid()) $$,
   '22023', null, 'a dish that is off the menu cannot be ordered');
 select throws_ok(
   $$ select public.place_order('00000000-0000-0000-0000-0000000000f1',
-       '[{"menu_item_id": "00000000-0000-0000-0000-000000000013", "quantity": 1}]', 'x') $$,
+       '[{"menu_item_id": "00000000-0000-0000-0000-000000000013", "quantity": 1}]', 'x', gen_random_uuid()) $$,
   '22023', null, 'a dish of another restaurant cannot be ordered');
-select throws_ok($$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x') $$,
+select throws_ok($$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x', gen_random_uuid()) $$,
   '22023', null, 'an order without dishes is refused');
 
 select lives_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000103', 'cancelled') $$,
@@ -286,7 +298,7 @@ select lives_ok(
 select throws_ok(
   $$ insert into restaurant_staff (restaurant_id, user_id) values ('00000000-0000-0000-0000-0000000000f2', auth.uid()) $$,
   '42501', null, 'staff cannot hire themselves at another restaurant');
-select throws_ok($$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x') $$, '42501', null,
+select throws_ok($$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x', gen_random_uuid()) $$, '42501', null,
   'staff cannot place orders');
 reset role;
 
@@ -378,7 +390,7 @@ select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-0000
   'a register cannot move an order of another restaurant');
 select throws_ok($$ select id from profiles $$, '42501', null, 'a register cannot read people');
 select throws_ok($$ select order_id from deliveries $$, '42501', null, 'a register cannot read deliveries');
-select throws_ok($$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x') $$, '42501', null,
+select throws_ok($$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x', gen_random_uuid()) $$, '42501', null,
   'a register cannot place orders');
 reset role;
 

@@ -31,7 +31,7 @@ select is_empty(
 );
 
 select ok(
-  not has_function_privilege('anon', 'public.place_order(uuid, jsonb, text)', 'execute'),
+  not has_function_privilege('anon', 'public.place_order(uuid, jsonb, text, uuid)', 'execute'),
   'anon cannot place an order'
 );
 select ok(
@@ -39,7 +39,7 @@ select ok(
   'anon cannot move a delivery'
 );
 select ok(
-  has_function_privilege('authenticated', 'public.place_order(uuid, jsonb, text)', 'execute'),
+  has_function_privilege('authenticated', 'public.place_order(uuid, jsonb, text, uuid)', 'execute'),
   'a signed in user can call place_order'
 );
 
@@ -107,7 +107,7 @@ select ok(
   'a cash register only switches dishes on and off'
 );
 select ok(
-  not has_function_privilege('integration', 'public.place_order(uuid, jsonb, text)', 'execute')
+  not has_function_privilege('integration', 'public.place_order(uuid, jsonb, text, uuid)', 'execute')
     and not has_function_privilege('integration', 'public.advance_delivery(uuid)', 'execute'),
   'a cash register neither orders nor delivers'
 );
