@@ -8,7 +8,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(125);
+select plan(126);
 
 -- act as a signed in user the way the api does: the user id in the jwt claims, the authenticated role
 create schema tests;
@@ -172,6 +172,11 @@ select results_eq(
   $$ select id from placed $$, 'sending the same order again gives back the first one');
 select results_eq($$ select count(*)::int from orders $$, $$ select customer1_orders + 1 from expected $$,
   'and does not make a second order');
+select throws_ok(
+  $$ select public.place_order('00000000-0000-0000-0000-0000000000f1',
+       '[{"menu_item_id": "00000000-0000-0000-0000-000000000011", "quantity": 5}]', 'Абая 10',
+       '00000000-0000-0000-0000-00000000aaaa') $$,
+  '22023', null, 'the same key with other dishes is refused, not answered with the old order');
 select throws_ok(
   $$ select public.place_order('00000000-0000-0000-0000-0000000000f1',
        '[{"menu_item_id": "00000000-0000-0000-0000-000000000011", "quantity": 1}]', 'Абая 10', null) $$,
