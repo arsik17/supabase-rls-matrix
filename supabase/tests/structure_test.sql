@@ -3,7 +3,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(23);
+select plan(24);
 
 select is_empty(
   $$ select tablename from pg_tables where schemaname = 'public' and not rowsecurity $$,
@@ -25,9 +25,20 @@ select is_empty(
 select is_empty(
   $$ select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname = 'private' and p.prokind = 'f'
-       and (not p.prosecdef or p.proconfig is null
+       and (p.proconfig is null
             or not exists (select 1 from unnest(p.proconfig) c where c like 'search_path=%')) $$,
-  'every private helper is security definer with a fixed search_path'
+  'every private function has a fixed search_path'
+);
+
+-- the helpers a policy calls must read tables past row level security, or policies would call each other
+select is_empty(
+  $$ select distinct called[1] from pg_policies,
+       regexp_matches(coalesce(qual, '') || ' ' || coalesce(with_check, ''), 'private\.(\w+)\(', 'g') as called
+     where not exists (
+       select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+       where n.nspname = 'private' and p.proname = called[1] and p.prosecdef
+     ) $$,
+  'every helper a policy calls is security definer'
 );
 
 select ok(
