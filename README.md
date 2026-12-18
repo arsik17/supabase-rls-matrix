@@ -1,0 +1,69 @@
+# supabase-rls-matrix
+
+[![ci](https://github.com/arsik17/supabase-rls-matrix/actions/workflows/ci.yml/badge.svg)](https://github.com/arsik17/supabase-rls-matrix/actions/workflows/ci.yml)
+
+The access layer of a food delivery backend on Supabase: who can read and change which rows, written as Postgres row level security and proven by 100 pgTAP assertions. Customers order, restaurant staff cook, couriers deliver, admins see everything, and everyone else, signed in or not, sees nothing but the menu.
+
+It is a companion to [food-order-agent](https://github.com/arsik17/food-order-agent), the bot that takes orders in free text. The bot talks to the database with a service role; this is the layer a restaurant app and a courier app would go through.
+
+I first built a matrix like this on a commercial project (119 assertions on a home maintenance platform). The schema and the code here are written from scratch for this repository; only the approach is the same.
+
+## Who can do what
+
+| Table | Customer | Restaurant staff | Courier | Admin |
+| --- | --- | --- | --- | --- |
+| `profiles` | read and rename own | read own | read own | read all |
+| `restaurants` | read | read | read | read, write |
+| `restaurant_staff` | | read own hires | | read, hire, fire |
+| `menu_items` | read available | read all of own restaurant, write own restaurant | read available | read, write all |
+| `orders` | read own; `place_order`; cancel while `new` | read own restaurant; set an open order to `cooking`, `ready` or `cancelled` | read the ones they deliver | read all, change status |
+| `order_items` | read with the order | read with the order | read with the order | read all |
+| `deliveries` | read for own orders | read; hand a `ready` order to a courier | read own; `advance_delivery` | read, assign |
+| `order_events` | read with the order | read with the order | read with the order | read all |
+
+Nobody changes a role, a price inside an order, a total or the event log through the API, not even an admin. `anon` has no grants and no policies at all.
+
+## Decisions
+
+- **Grants decide what, policies decide which rows.** Supabase grants every table to `anon` and `authenticated` by default, so the migration takes everything back and grants per statement and per column: a user may update `full_name` on `profiles` but not `role`; anyone may update `status` on `orders` but not `total`. A policy cannot express "this column only"; a column grant can.
+- **What a client must not decide goes through a function, not a write policy.** There is no insert policy on `orders`: `place_order` takes dish ids and quantities, checks that every dish is available at that restaurant and copies prices from the menu. A delivery moves only one step at a time through `advance_delivery`, which also refuses an order that was cancelled after the courier got it. A policy sees one row; these rules need several.
+- **Helpers for policies are `security definer` in a private schema.** The order policy asks "does this user deliver it?", and the delivery policy asks "can this user see the order?". Written as plain subqueries, each table's policies would call the other's forever. As `security definer` functions with a fixed `search_path` in a schema the API does not expose, they read the tables directly.
+- **A finished order is finished.** The staff update policy only sees orders that are `new`, `cooking` or `ready`, so a cancelled or delivered order cannot be brought back. `delivered` is not in its `with check` list: only the courier's function sets it.
+- **Every change leaves an event.** Triggers and the two functions write `order_events` with who did it; no role has `insert`, `update` or `delete` on it.
+
+## How the tests work
+
+[supabase/tests/structure_test.sql](supabase/tests/structure_test.sql) checks rules about the schema by reading the catalog: every table in `public` has row level security, `anon` has no grants, no policy applies to every role, every private helper is `security definer` with a fixed `search_path`, and the column grants above. These checks also cover tables added later: a new table without row level security fails here.
+
+[supabase/tests/rls_matrix_test.sql](supabase/tests/rls_matrix_test.sql) acts as each role the way PostgREST does, with the user id in `request.jwt.claims` and the `authenticated` role, and follows one rule set:
+
+1. **No count is written into a test.** Expected values are computed from the same tables with owner rights before anyone is impersonated, so a test checks the policy, not the fixtures of today.
+2. **Writes are tested as much as reads,** and a denial is checked by its real shape. A row hidden by `using` makes an update affect 0 rows, which an app can mistake for success, so it is asserted with `is_empty(... returning ...)`. A row stopped by `with check`, or a missing grant, raises `42501` and is asserted with `throws_ok`.
+3. **Fixtures prove the policy looks at the relationship, not just the role:** a stranger is a signed in customer with no orders; a second courier sees only the order handed to them; staff hired at a second restaurant see its orders at once.
+
+A test that cannot fail proves nothing, so the suite was also run against broken versions of the schema: row level security turned off on one table, a grant given to `anon`, the old policies below. Each time the right assertions failed.
+
+An automated security review of the first version found three holes, all closed before the first push and each now covered by a test:
+
+- staff could insert a delivery that started as `delivered`, because insert was granted on the whole row; it is now granted on `order_id` and `courier_id` only;
+- staff could move a cancelled or delivered order back to `cooking`, because the update policy did not look at the current status;
+- a courier could deliver an order that had been cancelled after it was handed over, because `advance_delivery` did not lock and check the order.
+
+## Running it
+
+Needs Docker and the Supabase CLI. The local ports are moved by a thousand (55321 and up), so it runs next to another Supabase project.
+
+```bash
+supabase db start
+supabase test db
+```
+
+CI runs the same two commands on every push.
+
+## Limitations
+
+- One role per user. A person who is both a courier and a customer needs two accounts.
+- Policies call helper functions for every row they check. That is fine for these tables; a large feed would need the checks folded into indexed joins or a materialized membership table, measured with `explain analyze`.
+- Storage buckets and realtime channels have policies of their own and are not covered here.
+- Roles and hires are changed with the service role or by an admin hire; there is no invitation flow.
+- Test users are inserted into `auth.users` directly with an id and an email, not through Supabase Auth.
