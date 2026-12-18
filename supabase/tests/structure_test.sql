@@ -3,7 +3,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(16);
+select plan(18);
 
 select is_empty(
   $$ select tablename from pg_tables where schemaname = 'public' and not rowsecurity $$,
@@ -61,8 +61,12 @@ select ok(
   'nobody changes an order total through the api'
 );
 select ok(
-  has_column_privilege('authenticated', 'public.orders', 'status', 'update'),
-  'the status of an order can be changed, the policies decide by whom'
+  not has_table_privilege('authenticated', 'public.orders', 'update'),
+  'an order is not updated directly: set_order_status checks every step'
+);
+select ok(
+  not has_function_privilege('anon', 'public.set_order_status(uuid, public.order_status)', 'execute'),
+  'anon cannot change an order status'
 );
 select ok(
   not has_table_privilege('authenticated', 'public.order_items', 'insert'),
@@ -80,6 +84,12 @@ select ok(
 select ok(
   not has_table_privilege('authenticated', 'public.order_events', 'insert'),
   'events are written by triggers and functions only'
+);
+
+select ok(
+  not has_table_privilege('authenticated', 'private.order_transitions', 'insert')
+    and not has_table_privilege('authenticated', 'private.order_transitions', 'select'),
+  'nobody reads or adds allowed status steps through the api'
 );
 
 select * from finish();

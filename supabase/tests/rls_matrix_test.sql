@@ -8,7 +8,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(84);
+select plan(90);
 
 -- act as a signed in user the way the api does: the user id in the jwt claims, the authenticated role
 create schema tests;
@@ -164,18 +164,18 @@ select throws_ok(
 select throws_ok($$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x') $$,
   '22023', null, 'an order without dishes is refused');
 
-select lives_ok($$ update orders set status = 'cancelled' where id = '00000000-0000-0000-0000-000000000103' $$,
+select lives_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000103', 'cancelled') $$,
   'a customer cancels their new order');
 select results_eq($$ select status::text from orders where id = '00000000-0000-0000-0000-000000000103' $$,
   $$ values ('cancelled') $$, 'the cancelled order says so');
-select is_empty(
-  $$ update orders set status = 'cancelled' where id = '00000000-0000-0000-0000-000000000101' returning id $$,
+select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000101', 'cancelled') $$, '22023', null,
   'a customer cannot cancel an order that is already cooked');
-select throws_ok($$ update orders set status = 'cooking' where id = (select id from placed) $$, '42501', null,
+select throws_ok($$ select public.set_order_status((select id from placed), 'cooking') $$, '22023', null,
   'a customer cannot move their order forward');
-select is_empty(
-  $$ update orders set status = 'cancelled' where id = '00000000-0000-0000-0000-000000000102' returning id $$,
+select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000102', 'cancelled') $$, '42501', null,
   'a customer cannot cancel someone else''s order');
+select throws_ok($$ update orders set status = 'cancelled' where id = '00000000-0000-0000-0000-000000000103' $$, '42501', null,
+  'nobody changes a status with a plain update');
 select throws_ok($$ update orders set total = 1 where id = (select id from placed) $$, '42501', null,
   'a customer cannot change a total');
 select throws_ok($$ select public.advance_delivery('00000000-0000-0000-0000-000000000101') $$, '42501', null,
@@ -210,19 +210,19 @@ select is_empty($$ select id from profiles where id <> auth.uid() $$,
 select is_empty($$ select user_id from restaurant_staff where user_id <> auth.uid() $$,
   'staff do not see who else is hired');
 
-select lives_ok($$ update orders set status = 'cooking' where id = (select id from placed) $$,
+select lives_ok($$ select public.set_order_status((select id from placed), 'cooking') $$,
   'staff start cooking an order of their restaurant');
 select results_eq(
   $$ select type, actor_id from order_events where order_id = (select id from placed) and type = 'status_cooking' $$,
   $$ values ('status_cooking', '00000000-0000-0000-0000-0000000000b1'::uuid) $$,
   'the status change is recorded with who made it');
-select throws_ok($$ update orders set status = 'delivered' where id = (select id from placed) $$, '42501', null,
+select throws_ok($$ select public.set_order_status((select id from placed), 'delivered') $$, '22023', null,
   'staff cannot mark an order delivered, only the courier can');
-select is_empty(
-  $$ update orders set status = 'cooking' where id = '00000000-0000-0000-0000-000000000102' returning id $$,
+select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000106', 'cooking') $$, '22023', null,
+  'staff cannot move a ready order back to cooking');
+select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000102', 'cooking') $$, '42501', null,
   'staff cannot move an order of another restaurant');
-select is_empty(
-  $$ update orders set status = 'cooking' where id = '00000000-0000-0000-0000-000000000103' returning id $$,
+select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000103', 'cooking') $$, '22023', null,
   'staff cannot bring back an order the customer cancelled');
 
 select lives_ok(
@@ -265,6 +265,9 @@ select throws_ok(
   '42501', null, 'staff cannot hand over an order of another restaurant');
 select throws_ok($$ select public.advance_delivery('00000000-0000-0000-0000-000000000104') $$, '42501', null,
   'staff cannot move a delivery for the courier');
+select lives_ok(
+  $$ insert into deliveries (order_id, courier_id) values ('00000000-0000-0000-0000-000000000106', '00000000-0000-0000-0000-0000000000c2') $$,
+  'staff hand a second order to the same courier');
 select throws_ok(
   $$ insert into restaurant_staff (restaurant_id, user_id) values ('00000000-0000-0000-0000-0000000000f2', auth.uid()) $$,
   '42501', null, 'staff cannot hire themselves at another restaurant');
@@ -289,8 +292,7 @@ select results_eq($$ select id from orders $$, $$ values ('00000000-0000-0000-00
   'and exactly those');
 select results_eq($$ select count(*)::int from deliveries $$, $$ select courier1_orders from expected $$,
   'a courier reads their deliveries');
-select is_empty(
-  $$ update orders set status = 'cancelled' where id = '00000000-0000-0000-0000-000000000101' returning id $$,
+select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000101', 'cancelled') $$, '42501', null,
   'a courier cannot change an order');
 select throws_ok(
   $$ update deliveries set status = 'delivered' where order_id = '00000000-0000-0000-0000-000000000101' $$,
@@ -315,8 +317,15 @@ select is_empty($$ select id from profiles where id <> auth.uid() $$,
 reset role;
 
 select tests.act_as('00000000-0000-0000-0000-0000000000c2');
-select results_eq($$ select id from orders $$, $$ values ('00000000-0000-0000-0000-000000000104'::uuid) $$,
-  'another courier reads only the order handed to them');
+select results_eq($$ select id from orders order by id $$, $$ values ('00000000-0000-0000-0000-000000000104'::uuid), ('00000000-0000-0000-0000-000000000106'::uuid) $$,
+  'another courier reads only the orders handed to them');
+select results_eq($$ select public.advance_delivery('00000000-0000-0000-0000-000000000106')::text $$, $$ values ('picked_up') $$,
+  'the second courier picks one of them up');
+reset role;
+
+select tests.act_as('00000000-0000-0000-0000-0000000000b1');
+select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000106', 'cancelled') $$, '22023', null,
+  'staff cannot cancel an order the courier has already picked up');
 reset role;
 
 -- -------------------------------------------------------------------- admin
@@ -329,13 +338,15 @@ select results_eq($$ select count(*)::int from orders $$, $$ select all_orders f
   'an admin reads every order');
 select results_eq($$ select count(*)::int from profiles $$, $$ select all_profiles from expected $$,
   'an admin reads every profile');
-select lives_ok($$ update orders set status = 'cancelled' where id = '00000000-0000-0000-0000-000000000102' $$,
+select lives_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000102', 'cancelled') $$,
   'an admin cancels any order');
 select results_eq(
   $$ select actor_id from order_events where order_id = '00000000-0000-0000-0000-000000000102' and type = 'status_cancelled' $$,
   $$ values ('00000000-0000-0000-0000-0000000000a1'::uuid) $$, 'and the cancel is recorded with the admin');
-select lives_ok($$ update orders set status = 'cancelled' where id = '00000000-0000-0000-0000-000000000104' $$,
-  'an admin cancels an order that a courier already has');
+select lives_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000104', 'cancelled') $$,
+  'an admin cancels an order a courier has not picked up yet');
+select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-000000000106', 'cancelled') $$, '22023', null,
+  'not even an admin cancels an order that is on its way');
 select lives_ok($$ insert into restaurants (name) values ('Restaurant Three') $$, 'an admin adds a restaurant');
 select lives_ok(
   $$ insert into restaurant_staff (restaurant_id, user_id)
