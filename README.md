@@ -6,7 +6,7 @@ The access layer of a food delivery backend on Supabase: who can read and change
 
 It is a companion to [food-order-agent](https://github.com/arsik17/food-order-agent), the bot that takes orders in free text. The bot talks to the database with a service role; this is the layer a restaurant app and a courier app would go through.
 
-I first built a matrix like this on a commercial project (119 assertions on a home maintenance platform). The schema and the code here are written from scratch for this repository; only the approach is the same.
+The approach comes from a commercial project, see [where the approach comes from](#where-the-approach-comes-from). The schema and the code here are written from scratch for this repository.
 
 ## Who can do what
 
@@ -36,6 +36,13 @@ Nobody changes a role, a price inside an order, a total or the event log through
 - **An order is placed once per idempotency key.** The client makes up a key per order and sends it with every try; a retry after a timeout gives back the first order instead of a second one. Two tries at the same moment are serialized with an advisory lock on the key. The request leaves a fingerprint, so the same key with other dishes is refused instead of quietly answered with the old order.
 - **Every change leaves a record with its author.** Order changes go to `order_events`; changes to restaurants, hires and dishes, the stop list included, go to `audit_log` with the old and new row. One trigger fills in the author of every event, so no function can forget it: the user, the kind of caller (customer, staff, courier, admin, cash register or a system script with the service role) and, for a register, its restaurant. A register has no user id, and before this its changes were recorded with an empty author. Only admins read the audit log, and nobody changes either log.
 - **The address is personal data, given out while it is needed.** A policy chooses rows, not columns, so the `delivery_address` column is closed and `delivery_address()` gives it out: always to the customer and to admins, to the restaurant and the courier only while the order is open. A cash register never gets it: the kitchen does not need it.
+
+## Where the approach comes from
+
+I first built a matrix like this for a commercial home maintenance platform: an admin, technician and homeowner app on Supabase with an offline cache on the technician's phone, tested in the end with 119 pgTAP assertions. The client's code is not mine to publish, so this repository rebuilds the approach on a new schema. Its rules come from two problems on that project:
+
+- **The first matrix had counts written into it and did not run in CI.** It had 23 assertions comparing what each role could see with numbers taken from the seed data. As the data moved on, 6 of them were failing and nobody noticed. The rewrite computed expected values from the tables under owner rights, added writes, and put the matrix in CI.
+- **The offline queue lost a technician's writes without a sign.** Changes made offline were replayed with an upsert, and PostgREST runs an upsert as `INSERT ... ON CONFLICT`, which needs an insert policy even when the row exists. Technicians had none, so the server refused their edits while the app's optimistic cache showed them as saved; the next visit of a recurring job, created on the phone, never reached the server either. A matrix that tested only reads could not have caught it. The fix replayed updates as plain updates and added a narrow insert policy for the one insert a technician needs, and from then on the matrix tested every write and every kind of denial.
 
 ## How the tests work
 
