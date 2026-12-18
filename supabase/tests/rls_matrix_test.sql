@@ -8,7 +8,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(115);
+select plan(125);
 
 -- act as a signed in user the way the api does: the user id in the jwt claims, the authenticated role
 create schema tests;
@@ -208,6 +208,12 @@ select throws_ok($$ update orders set total = 1 where id = (select id from place
 select throws_ok($$ select public.advance_delivery('00000000-0000-0000-0000-000000000101') $$, '42501', null,
   'a customer cannot move a delivery');
 select throws_ok($$ delete from order_events $$, '42501', null, 'a customer cannot delete events');
+select throws_ok($$ select delivery_address from orders $$, '42501', null,
+  'nobody reads the address column directly');
+select results_eq($$ select public.delivery_address('00000000-0000-0000-0000-000000000101') $$, $$ values ('Абая 10') $$,
+  'a customer reads the address of their order');
+select throws_ok($$ select public.delivery_address('00000000-0000-0000-0000-000000000102') $$, '42501', null,
+  'a customer cannot read the address of someone else''s order');
 reset role;
 
 -- ----------------------------------------------------------------- stranger
@@ -218,6 +224,8 @@ select is_empty($$ select id from orders $$, 'a stranger reads no orders');
 select is_empty($$ select order_id from order_items $$, 'a stranger reads no order lines');
 select is_empty($$ select order_id from deliveries $$, 'a stranger reads no deliveries');
 select is_empty($$ select id from order_events $$, 'a stranger reads no events');
+select throws_ok($$ select public.delivery_address('00000000-0000-0000-0000-000000000101') $$, '42501', null,
+  'a stranger reads no addresses');
 select results_eq($$ select count(*)::int from menu_items $$, $$ select available_dishes from expected $$,
   'a stranger reads the menu');
 reset role;
@@ -237,6 +245,10 @@ select is_empty($$ select id from profiles where id <> auth.uid() $$,
 select is_empty($$ select user_id from restaurant_staff where user_id <> auth.uid() $$,
   'staff do not see who else is hired');
 select is_empty($$ select id from audit_log $$, 'staff do not read the audit log');
+select results_eq($$ select public.delivery_address((select id from placed)) $$, $$ values ('Абая 10') $$,
+  'staff read the address of an open order of their restaurant');
+select throws_ok($$ select public.delivery_address('00000000-0000-0000-0000-000000000103') $$, '42501', null,
+  'staff cannot read the address of an order that was cancelled');
 
 select lives_ok($$ select public.set_order_status((select id from placed), 'cooking') $$,
   'staff start cooking an order of their restaurant');
@@ -326,6 +338,8 @@ select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-0000
 select throws_ok(
   $$ update deliveries set status = 'delivered' where order_id = '00000000-0000-0000-0000-000000000101' $$,
   '42501', null, 'a courier cannot jump to delivered with an update');
+select results_eq($$ select public.delivery_address('00000000-0000-0000-0000-000000000101') $$, $$ values ('Абая 10') $$,
+  'a courier reads the address of the order they carry');
 select results_eq($$ select public.advance_delivery('00000000-0000-0000-0000-000000000101')::text $$,
   $$ values ('picked_up') $$, 'a courier picks the order up');
 select results_eq($$ select public.advance_delivery('00000000-0000-0000-0000-000000000101')::text $$,
@@ -334,6 +348,8 @@ select results_eq($$ select status::text from orders where id = '00000000-0000-0
   $$ values ('delivered') $$, 'delivering closes the order');
 select throws_ok($$ select public.advance_delivery('00000000-0000-0000-0000-000000000101') $$, '22023', null,
   'a finished delivery does not move again');
+select throws_ok($$ select public.delivery_address('00000000-0000-0000-0000-000000000101') $$, '42501', null,
+  'once it is delivered, the courier no longer reads the address');
 select throws_ok($$ select public.advance_delivery('00000000-0000-0000-0000-000000000104') $$, '42501', null,
   'a courier cannot move another courier''s delivery');
 select results_eq(
@@ -392,6 +408,8 @@ select throws_ok($$ select public.set_order_status('00000000-0000-0000-0000-0000
   'a register cannot move an order of another restaurant');
 select throws_ok($$ select id from profiles $$, '42501', null, 'a register cannot read people');
 select throws_ok($$ select order_id from deliveries $$, '42501', null, 'a register cannot read deliveries');
+select throws_ok($$ select public.delivery_address('00000000-0000-0000-0000-000000000108') $$, '42501', null,
+  'a register does not read addresses: the kitchen does not need them');
 select throws_ok($$ select public.place_order('00000000-0000-0000-0000-0000000000f1', '[]', 'x', gen_random_uuid()) $$, '42501', null,
   'a register cannot place orders');
 reset role;
@@ -445,6 +463,8 @@ select results_eq(
   $$ select count(*)::int from audit_log where table_name = 'restaurant_staff' and action = 'insert' and actor_role = 'admin' $$,
   $$ select 1 $$, 'and the hire they just made');
 select throws_ok($$ delete from audit_log $$, '42501', null, 'an admin cannot delete from the audit log');
+select results_eq($$ select public.delivery_address('00000000-0000-0000-0000-000000000101') $$, $$ values ('Абая 10') $$,
+  'an admin reads the address of a delivered order');
 select throws_ok($$ update order_events set type = 'placed' $$, '42501', null, 'an admin cannot rewrite the event log');
 select throws_ok($$ delete from order_events $$, '42501', null, 'an admin cannot delete from the event log');
 select throws_ok($$ update profiles set role = 'admin' where id = '00000000-0000-0000-0000-0000000000d1' $$, '42501', null,
