@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/arsik17/supabase-rls-matrix/actions/workflows/ci.yml/badge.svg)](https://github.com/arsik17/supabase-rls-matrix/actions/workflows/ci.yml)
 
-The access layer of a food delivery backend on Supabase: who can read and change which rows, written as Postgres row level security and proven by 100 pgTAP assertions. Customers order, restaurant staff cook, couriers deliver, admins see everything, and everyone else, signed in or not, sees nothing but the menu.
+The access layer of a food delivery backend on Supabase: who can read and change which rows, written as Postgres row level security and proven by 130 pgTAP assertions. Customers order, restaurant staff cook, couriers deliver, a restaurant's cash register keeps the stop list, admins see everything, and everyone else, signed in or not, sees nothing but the menu.
 
 It is a companion to [food-order-agent](https://github.com/arsik17/food-order-agent), the bot that takes orders in free text. The bot talks to the database with a service role; this is the layer a restaurant app and a courier app would go through.
 
@@ -10,25 +10,30 @@ I first built a matrix like this on a commercial project (119 assertions on a ho
 
 ## Who can do what
 
-| Table | Customer | Restaurant staff | Courier | Admin |
-| --- | --- | --- | --- | --- |
-| `profiles` | read and rename own | read own | read own | read all |
-| `restaurants` | read | read | read | read, write |
-| `restaurant_staff` | | read own hires | | read, hire, fire |
-| `menu_items` | read available | read all of own restaurant, write own restaurant | read available | read, write all |
-| `orders` | read own; `place_order`; cancel while `new` | read own restaurant; set an open order to `cooking`, `ready` or `cancelled` | read the ones they deliver | read all, change status |
-| `order_items` | read with the order | read with the order | read with the order | read all |
-| `deliveries` | read for own orders | read; hand a `ready` order to a courier | read own; `advance_delivery` | read, assign |
-| `order_events` | read with the order | read with the order | read with the order | read all |
+| Table | Customer | Restaurant staff | Courier | Cash register | Admin |
+| --- | --- | --- | --- | --- | --- |
+| `profiles` | read and rename own | read own | read own | | read all |
+| `restaurants` | read | read | read | | read, write |
+| `restaurant_staff` | | read own hires | | | read, hire, fire |
+| `menu_items` | read available | read all of own restaurant, write own restaurant | read available | read own restaurant, switch `is_available` | read, write all |
+| `orders` | read own; `place_order`; cancel while `new` | read own restaurant; cook, make ready, cancel | read the ones they deliver | read own restaurant; cook, make ready, cancel | read all; cook, make ready, cancel |
+| `order_items` | read with the order | read with the order | read with the order | read with the order | read all |
+| `deliveries` | read for own orders | read; hand a `ready` order to a courier | read own; `advance_delivery` | | read, assign |
+| `order_events` | read with the order | read with the order | read with the order | | read all |
+
+Order statuses change only through `set_order_status`, along the steps in `private.order_transitions`.
 
 Nobody changes a role, a price inside an order, a total or the event log through the API, not even an admin. `anon` has no grants and no policies at all.
 
 ## Decisions
 
-- **Grants decide what, policies decide which rows.** Supabase grants every table to `anon` and `authenticated` by default, so the migration takes everything back and grants per statement and per column: a user may update `full_name` on `profiles` but not `role`; anyone may update `status` on `orders` but not `total`. A policy cannot express "this column only"; a column grant can.
+- **Grants decide what, policies decide which rows.** Supabase grants every table to `anon` and `authenticated` by default, so the migration takes everything back and grants per statement and per column: a user may update `full_name` on `profiles` but not `role`, and a cash register may update `is_available` on a dish but not its price. A policy cannot express "this column only"; a column grant can.
 - **What a client must not decide goes through a function, not a write policy.** There is no insert policy on `orders`: `place_order` takes dish ids and quantities, checks that every dish is available at that restaurant and copies prices from the menu. A delivery moves only one step at a time through `advance_delivery`, which also refuses an order that was cancelled after the courier got it. A policy sees one row; these rules need several.
 - **Helpers for policies are `security definer` in a private schema.** The order policy asks "does this user deliver it?", and the delivery policy asks "can this user see the order?". Written as plain subqueries, each table's policies would call the other's forever. As `security definer` functions with a fixed `search_path` in a schema the API does not expose, they read the tables directly.
-- **A finished order is finished.** The staff update policy only sees orders that are `new`, `cooking` or `ready`, so a cancelled or delivered order cannot be brought back. `delivered` is not in its `with check` list: only the courier's function sets it.
+- **A policy compares rows with a set computed once, not with a function called per row.** The first version asked `can_see_order(id)` for every row; a staff member counting their orders among 10 000 took 619 ms. Now a policy asks once per query for "the restaurants I work at" and "the orders I deliver", wraps every call in `(select ...)` so Postgres runs it once, and compares rows with a hashed set: 0.86 ms for the same query. The matrix passed unchanged before and after, which is the point of having it. Measured with [scripts/bench_policies.sql](scripts/bench_policies.sql).
+- **Statuses move along a table of allowed steps.** Update policies could only say which statuses a role may write, not from where: staff could move a ready order back to cooking. Now `set_order_status` finds out who is calling (customer of the order, staff of its restaurant, its cash register or an admin) and looks the step up in `private.order_transitions`; a step that is not there is refused. An order the courier has picked up cannot be cancelled by anyone, and `delivered` is reached only through `advance_delivery`.
+- **A cash register gets its own role, not the service role.** A POS like iiko or r_keeper keeps the stop list and reports kitchen statuses. With the service role it would skip every policy. Here it calls the API with a JWT that says `role: integration` and its restaurant id; the role can switch dishes on and off and move orders of that restaurant, and nothing else: no people, no deliveries, no prices, no event log.
+- **An order is placed once per idempotency key.** The client makes up a key per order and sends it with every try; a retry after a timeout gives back the first order instead of a second one. Two tries at the same moment are serialized with an advisory lock on the key.
 - **Every change leaves an event.** Triggers and the two functions write `order_events` with who did it; no role has `insert`, `update` or `delete` on it.
 
 ## How the tests work
@@ -39,9 +44,9 @@ Nobody changes a role, a price inside an order, a total or the event log through
 
 1. **No count is written into a test.** Expected values are computed from the same tables with owner rights before anyone is impersonated, so a test checks the policy, not the fixtures of today.
 2. **Writes are tested as much as reads,** and a denial is checked by its real shape. A row hidden by `using` makes an update affect 0 rows, which an app can mistake for success, so it is asserted with `is_empty(... returning ...)`. A row stopped by `with check`, or a missing grant, raises `42501` and is asserted with `throws_ok`.
-3. **Fixtures prove the policy looks at the relationship, not just the role:** a stranger is a signed in customer with no orders; a second courier sees only the order handed to them; staff hired at a second restaurant see its orders at once.
+3. **Fixtures prove the policy looks at the relationship, not just the role:** a stranger is a signed in customer with no orders; a second courier sees only the orders handed to them; staff hired at a second restaurant see its orders at once; a dish the cash register puts on the stop list disappears from a customer's menu at once.
 
-A test that cannot fail proves nothing, so the suite was also run against broken versions of the schema: row level security turned off on one table, a grant given to `anon`, the old policies below. Each time the right assertions failed.
+A test that cannot fail proves nothing, so the suite was also run against broken versions of the schema: row level security turned off on one table, a grant given to `anon`, a price grant given to the cash register, the old policies below. Each time the right assertions failed.
 
 An automated security review of the first version found three holes, all closed before the first push and each now covered by a test:
 
@@ -58,12 +63,20 @@ supabase db start
 supabase test db
 ```
 
-CI runs the same two commands on every push.
+CI runs the same two commands on every push. To see what the order policy costs on 10 000 orders:
+
+```bash
+psql postgresql://postgres:postgres@127.0.0.1:55322/postgres -f scripts/bench_policies.sql
+```
 
 ## Limitations
 
 - One role per user. A person who is both a courier and a customer needs two accounts.
-- Policies call helper functions for every row they check. That is fine for these tables; a large feed would need the checks folded into indexed joins or a materialized membership table, measured with `explain analyze`.
+- A role is global, not per restaurant: someone who owns one restaurant and cooks at another cannot be described. The usual fix puts memberships into the JWT with a Supabase auth hook, at a price: a fired employee keeps access until their token expires.
+- The cash register's JWT is signed with the project secret by hand; there is no rotation or revocation of a single register's key.
+- The same idempotency key with different dishes gives back the first order without saying the dishes differ.
+- Admin actions on menus and hires are not written to the event log, only order changes are.
+- A courier and the restaurant can read the delivery address after the order is delivered; it is not hidden once a delivery ends.
 - Storage buckets and realtime channels have policies of their own and are not covered here.
 - Roles and hires are changed with the service role or by an admin hire; there is no invitation flow.
 - Test users are inserted into `auth.users` directly with an id and an email, not through Supabase Auth.
